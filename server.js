@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 
-const HTTP_PORT = Number(process.env.PORT) || 3000;
+const HTTP_PORT = Number(process.env.PORT) || 8080;
 const TCP_PORT = Number(process.env.TCP_PORT) || 8443;
 const DATA_DIR = fs.existsSync("/data") ? "/data" : __dirname;
 const STATE_FILE = path.join(DATA_DIR, "nexus_state.json");
@@ -14,7 +14,7 @@ const SCANNER_RE = /(masscan|zgrab|censys|shodan|nuclei|sqlmap|nikto|nmap|dirbus
 const DEFAULT_STATE = {
   adminKey: "",
   blockScanners: true,
-  tcpProxyEndpoint: "", // مثال: monorail.proxy.rlwy.net:45123
+  tcpProxyEndpoint: "",
   stealth: {
     sni: "",
     path: "/api/v2/telemetry/sync",
@@ -60,7 +60,7 @@ const DEFAULT_STATE = {
       name: "dario_01",
       uuid: "f47ac10b-58cc-4372-a567-0e02b2c3d479",
       subToken: "nx_dario_9f8a2c",
-      protocol: "all", // all | vless | trojan | ss
+      protocol: "all",
       quota: 150,
       used: 0,
       days: 30,
@@ -76,8 +76,8 @@ const DEFAULT_STATE = {
       status: "Active"
     },
     {
-      title: "hCaptcha Camouflage Active",
-      detail: "مسیر اصلی روی www.hcaptcha.com استتار شد",
+      title: "Advanced Router Active",
+      detail: "مسیریابی چندصفحه‌ای /price-in/* آماده است",
       time: "اکنون",
       status: "Protected"
     }
@@ -139,7 +139,7 @@ function recordUserTraffic(userId, bytes) {
   persistState(false);
 }
 
-// --- Shared SOCKS5-style Target Address Parser (Used by Trojan & Shadowsocks) ---
+// --- Target Address Parser ---
 function parseSocksAddress(buf, startOffset) {
   if (buf.length < startOffset + 1) return null;
   const atyp = buf[startOffset];
@@ -147,7 +147,7 @@ function parseSocksAddress(buf, startOffset) {
   let host = "";
 
   if (atyp === 1) {
-    if (buf.length < idx + 4 + 2) return null;
+    if (buf.length < idx + 6) return null;
     host = `${buf[idx]}.${buf[idx + 1]}.${buf[idx + 2]}.${buf[idx + 3]}`;
     idx += 4;
   } else if (atyp === 3) {
@@ -158,11 +158,9 @@ function parseSocksAddress(buf, startOffset) {
     host = buf.subarray(idx, idx + len).toString("utf8");
     idx += len;
   } else if (atyp === 4) {
-    if (buf.length < idx + 16 + 2) return null;
+    if (buf.length < idx + 18) return null;
     const parts = [];
-    for (let i = 0; i < 8; i++) {
-      parts.push(buf.readUInt16BE(idx + i * 2).toString(16));
-    }
+    for (let i = 0; i < 8; i++) parts.push(buf.readUInt16BE(idx + i * 2).toString(16));
     host = parts.join(":");
     idx += 16;
   } else {
@@ -261,7 +259,6 @@ function tryParseTrojan(buf) {
   if (addrInfo.error) return { error: "Invalid Trojan atyp" };
   if (buf.length < addrInfo.nextOffset + 2) return "NEED_MORE";
 
-  // Verify trailing CRLF after port
   if (buf[addrInfo.nextOffset] !== 0x0d || buf[addrInfo.nextOffset + 1] !== 0x0a) {
     return { error: "Malformed Trojan CRLF" };
   }
@@ -277,7 +274,7 @@ function tryParseTrojan(buf) {
   };
 }
 
-// --- 3. Shadowsocks AEAD (aes-128-gcm) Helpers & Parser ---
+// --- 3. Shadowsocks AEAD (aes-128-gcm) ---
 function evpBytesToKey(password, keyLen = 16) {
   const passBuf = Buffer.from(password, "utf8");
   const chunks = [];
@@ -315,7 +312,6 @@ function ssEncryptBlock(subkey, nonce, plainText) {
 }
 
 function tryInitShadowsocks(buf) {
-  // Needs 16B salt + 2B encrypted len + 16B tag = 34 bytes minimum
   if (buf.length < 34) return "NEED_MORE";
   const salt = buf.subarray(0, 16);
   const encLen = buf.subarray(16, 18);
@@ -350,26 +346,17 @@ function tryInitShadowsocks(buf) {
         rawData: firstPlain.subarray(addrInfo.nextOffset),
         consumedBytes: 34 + payloadLen + 16
       };
-    } catch (e) {
-      // Wrong user key, continue checking next user
-    }
+    } catch (e) {}
   }
   return { error: "Shadowsocks auth failed" };
 }
 
-// --- Relay Engine for Outbound TCP & DNS ---
-function bridgeStreamToTarget({
-  clientSocket,
-  session,
-  initialEncryptedBuf,
-  writeToClient,
-  closeClient
-}) {
+// --- Relay Bridge ---
+function bridgeStreamToTarget({ clientSocket, session, initialEncryptedBuf, writeToClient, closeClient }) {
   let remoteSocket = null;
   let headerSent = false;
   let ssLeftover = initialEncryptedBuf || Buffer.alloc(0);
 
-  // Shadowsocks TX state
   let txSubkey = null;
   let txNonce = Buffer.alloc(12, 0);
   let txSaltSent = false;
@@ -423,7 +410,6 @@ function bridgeStreamToTarget({
       }
       if (ssLeftover.length < 18 + payloadLen + 16) break;
       try {
-        // Advance real rxNonce for length block
         ssDecryptBlock(session.rxSubkey, session.rxNonce, ssLeftover.subarray(0, 2), ssLeftover.subarray(2, 18));
         const plain = ssDecryptBlock(
           session.rxSubkey,
@@ -464,9 +450,7 @@ function bridgeStreamToTarget({
       closeClient();
       return null;
     }
-    if (session.rawData && session.rawData.length > 0) {
-      handleUdpDns(session.rawData);
-    }
+    if (session.rawData && session.rawData.length > 0) handleUdpDns(session.rawData);
     return {
       onClientData(chunk) {
         const plain = decodeIncoming(chunk);
@@ -477,9 +461,7 @@ function bridgeStreamToTarget({
   }
 
   remoteSocket = net.connect({ host: session.addressRemote, port: session.portRemote }, () => {
-    if (session.rawData && session.rawData.length > 0) {
-      remoteSocket.write(session.rawData);
-    }
+    if (session.rawData && session.rawData.length > 0) remoteSocket.write(session.rawData);
     if (ssLeftover.length > 0 && session.protocol === "ss") {
       const extra = decodeIncoming(Buffer.alloc(0));
       if (extra.length > 0) remoteSocket.write(extra);
@@ -520,7 +502,7 @@ function bridgeStreamToTarget({
   };
 }
 
-// --- RAW TCP PROXY SERVER (For Railway TCP Proxy -> VLESS / Trojan / Shadowsocks) ---
+// --- RAW TCP PROXY SERVER ---
 const rawTcpServer = net.createServer(clientSocket => {
   clientSocket.setNoDelay(true);
   let handshakeBuf = Buffer.alloc(0);
@@ -546,11 +528,8 @@ const rawTcpServer = net.createServer(clientSocket => {
       return;
     }
 
-    // 1. Check VLESS
     let parsed = tryParseVless(handshakeBuf);
-    // 2. Check Trojan
     if (!parsed) parsed = tryParseTrojan(handshakeBuf);
-    // 3. Check Shadowsocks AEAD
     if (!parsed) parsed = tryInitShadowsocks(handshakeBuf);
 
     if (parsed === "NEED_MORE") return;
@@ -573,7 +552,7 @@ const rawTcpServer = net.createServer(clientSocket => {
   });
 });
 
-// --- Native WebSocket Upgrade Handler (For HTTP Domain -> VLESS / Trojan WS) ---
+// --- Native WebSocket Upgrade Handler ---
 function sendWsFrame(socket, opcode, payload) {
   if (!socket.writable) return true;
   const len = payload.length;
@@ -769,7 +748,7 @@ async function proxyHCaptcha(req, res, parsedUrl) {
   }
 }
 
-// --- Multi-Protocol Link Generator (TCP Proxy + WS TLS) ---
+// --- Multi-Protocol Link Generator ---
 function buildUserLinks(user, nodes, stealth, tcpEndpointGlobal, currentHost) {
   const cleanHost = String(currentHost || "example.com").split(":")[0];
   const basePath = (stealth.path || "/api/v2/telemetry/sync").trim();
@@ -785,7 +764,6 @@ function buildUserLinks(user, nodes, stealth, tcpEndpointGlobal, currentHost) {
     const wsAddr = (!node.address || node.address === "auto") ? cleanHost : node.address.trim();
     const fullPath = encodeURIComponent(basePath + sep + "node=" + encodeURIComponent(node.id) + edParam);
 
-    // 1. Raw TCP Proxy Links (when Railway TCP Proxy host:port is set)
     if (rawTcp && rawTcp.includes(":")) {
       const [tcpHost, tcpPort] = rawTcp.split(":");
       if (protoPref === "all" || protoPref === "vless") {
@@ -803,7 +781,6 @@ function buildUserLinks(user, nodes, stealth, tcpEndpointGlobal, currentHost) {
       }
     }
 
-    // 2. HTTP/WS + TLS Links (Railway Public Domain)
     if (protoPref === "all" || protoPref === "vless") {
       const tag = encodeURIComponent(`${node.flag} ${node.name} [VLESS-WS] | ${user.name}`);
       links.push(`vless://${user.uuid}@${wsAddr}:${node.port || 443}?encryption=none&security=tls&sni=${encodeURIComponent(sni)}&fp=${fpEnc}&type=ws&path=${fullPath}&host=${encodeURIComponent(sni)}#${tag}`);
@@ -816,17 +793,15 @@ function buildUserLinks(user, nodes, stealth, tcpEndpointGlobal, currentHost) {
   return links;
 }
 
-// --- Cyberpunk HUD NEXUS Control System UI (/price-in) ---
-function panelHtml(host) {
-  const safeHost = String(host || "").split(":")[0].replace(/[^a-zA-Z0-9.-]/g, "");
-  return `<!DOCTYPE html>
+// --- Cyberpunk HUD UI using String.raw (Zero Escape Bugs + Full /price-in/* SPA Router) ---
+const PANEL_TEMPLATE = String.raw`<!DOCTYPE html>
 <html lang="fa" dir="rtl">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#040812">
-<title>NEXUS — TCP PROXY & MULTI-PROTOCOL</title>
+<title>NEXUS — CONTROL SYSTEM</title>
 <style>
 :root{
-  --bg:#040812;--card:rgba(8,16,34,0.84);--cyan:#00e5ff;--blue:#3b82f6;
+  --bg:#040812;--card:rgba(8,16,34,0.86);--cyan:#00e5ff;--blue:#3b82f6;
   --purple:#a855f7;--green:#10b981;--red:#f43f5e;--text:#e6f4ff;--muted:#6e88a8;--line:rgba(0,229,255,0.22);
 }
 *{box-sizing:border-box}
@@ -848,33 +823,38 @@ button,input,select,textarea{font:inherit}button{cursor:pointer;color:inherit}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;direction:ltr;text-align:left}
 .hud-top{
   position:sticky;top:0;z-index:20;display:flex;align-items:center;justify-content:space-between;gap:12px;
-  padding:10px 18px;background:rgba(4,9,20,0.92);backdrop-filter:blur(12px);
-  border-bottom:1px solid var(--line);box-shadow:0 4px 30px rgba(0,229,255,0.08);
+  padding:10px 18px;background:rgba(4,9,20,0.94);backdrop-filter:blur(12px);
+  border-bottom:1px solid var(--line);box-shadow:0 4px 30px rgba(0,229,255,0.08);flex-wrap:wrap;
 }
-.brand{display:flex;align-items:center;gap:10px}
+.brand{display:flex;align-items:center;gap:10px;cursor:pointer}
 .hex-logo{
   width:38px;height:38px;clip-path:polygon(50% 0%, 95% 25%, 95% 75%, 50% 100%, 5% 75%, 5% 25%);
   background:linear-gradient(135deg,var(--cyan),#2563eb);display:grid;place-items:center;color:#020813;font-weight:900;font-size:16px;
   box-shadow:0 0 20px rgba(0,229,255,0.6);
 }
 .brand-title b{display:block;font-size:16px;letter-spacing:2px;color:#fff;text-shadow:0 0 10px rgba(0,229,255,0.4)}
-.brand-title small{display:block;font-size:9px;letter-spacing:2px;color:var(--cyan)}
-.hud-tabs{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.hud-tabs button{background:transparent;border:0;color:var(--muted);padding:8px 14px;font-size:11px;font-weight:700;letter-spacing:1px;position:relative;transition:.2s}
+.brand-title small{display:block;font-size:9px;letter-spacing:1.4px;color:var(--cyan)}
+.hud-tabs{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.hud-tabs button{background:transparent;border:0;color:var(--muted);padding:8px 12px;font-size:11px;font-weight:700;letter-spacing:.6px;position:relative;transition:.2s}
 .hud-tabs button:hover{color:#fff}
 .hud-tabs button.active{color:var(--cyan);text-shadow:0 0 12px rgba(0,229,255,0.65)}
 .hud-tabs button.active::after{content:"";position:absolute;bottom:-11px;left:10%;right:10%;height:2px;background:var(--cyan);box-shadow:0 0 12px var(--cyan)}
 .hud-right{display:flex;align-items:center;gap:10px}
-.hud-icon-btn{width:34px;height:34px;border-radius:8px;border:1px solid rgba(0,229,255,0.25);background:rgba(10,20,40,0.8);display:grid;place-items:center;color:var(--cyan);transition:.18s}
+.hud-icon-btn{width:34px;height:34px;border-radius:8px;border:1px solid rgba(0,229,255,0.25);background:rgba(10,20,40,0.85);display:grid;place-items:center;color:var(--cyan);transition:.18s}
 .hud-icon-btn:hover{border-color:var(--cyan);box-shadow:0 0 12px rgba(0,229,255,0.3)}
-.admin-pill{display:flex;align-items:center;gap:9px;padding:4px 10px;border-radius:20px;border:1px solid rgba(0,229,255,0.25);background:rgba(10,22,44,0.8)}
+.admin-pill{display:flex;align-items:center;gap:9px;padding:4px 10px;border-radius:20px;border:1px solid rgba(0,229,255,0.25);background:rgba(10,22,44,0.85)}
 .admin-pill .av{width:26px;height:26px;border-radius:50%;background:linear-gradient(135deg,var(--cyan),var(--purple));display:grid;place-items:center;color:#030814;font-weight:900;font-size:11px}
 .admin-pill b{display:block;font-size:10px;letter-spacing:1px}.admin-pill small{display:block;font-size:8px;color:var(--cyan)}
-.hud-shell{position:relative;z-index:1;display:grid;grid-template-columns:54px 1fr;min-height:calc(100vh - 112px)}
-.rail{background:rgba(5,11,24,0.9);border-left:1px solid var(--line);display:flex;flex-direction:column;align-items:center;padding:14px 0;gap:10px}
+.route-bar{
+  position:relative;z-index:5;background:rgba(6,13,28,0.85);border-bottom:1px solid rgba(0,229,255,0.14);
+  padding:6px 18px;display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:10px;
+}
+.crumb-path{color:var(--cyan);font-family:monospace;direction:ltr}
+.hud-shell{position:relative;z-index:1;display:grid;grid-template-columns:54px 1fr;min-height:calc(100vh - 140px)}
+.rail{background:rgba(5,11,24,0.92);border-left:1px solid var(--line);display:flex;flex-direction:column;align-items:center;padding:14px 0;gap:10px}
 .rail button{width:36px;height:36px;border-radius:9px;border:1px solid transparent;background:transparent;color:var(--muted);display:grid;place-items:center;font-size:15px;transition:.2s}
 .rail button:hover,.rail button.active{color:var(--cyan);border-color:rgba(0,229,255,0.45);background:rgba(0,229,255,0.12);box-shadow:0 0 14px rgba(0,229,255,0.22)}
-.workspace{padding:16px 18px 80px;max-width:1720px;width:100%;margin:0 auto}
+.workspace{padding:16px 18px 86px;max-width:1720px;width:100%;margin:0 auto}
 .view{display:none}.view.active{display:block}
 .cyber-box{background:var(--card);border:1px solid rgba(0,229,255,0.24);border-radius:12px;padding:15px;position:relative;box-shadow:inset 0 0 24px rgba(0,229,255,0.04), 0 10px 30px rgba(0,0,0,0.45)}
 .cyber-box.purple{border-color:rgba(168,85,247,0.34);box-shadow:inset 0 0 24px rgba(168,85,247,0.06), 0 10px 30px rgba(0,0,0,0.45)}
@@ -906,7 +886,7 @@ button,input,select,textarea{font:inherit}button{cursor:pointer;color:inherit}
 .map-stage svg{width:100%;height:100%}
 .net-kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:12px 0}
 .nkpi{background:rgba(6,14,30,0.85);border:1px solid rgba(0,229,255,0.16);border-radius:9px;padding:8px 10px}
-.nkpi small{display:block;font-size:9px;color:var(--muted)}.nkpi strong{display:block;font-size:15px;color:#fff;margin:2px 0}.nkpi span{font-size:9px;color:var(--green)}
+.nkpi small{display:block;font-size:9px;color:var(--muted)}.nkpi strong{display:block;font-size:14px;color:#fff;margin:2px 0}.nkpi span{font-size:9px;color:var(--green)}
 .wave-box{background:rgba(5,11,24,0.85);border:1px solid rgba(168,85,247,0.22);border-radius:10px;padding:10px 12px}
 .wave-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-size:10px;color:var(--muted)}
 .wave-box canvas{width:100%;height:92px;display:block}
@@ -922,16 +902,16 @@ button,input,select,textarea{font:inherit}button{cursor:pointer;color:inherit}
 .threat-row{display:flex;align-items:center;justify-content:space-between;gap:8px;background:rgba(8,15,32,0.85);border:1px solid rgba(168,85,247,0.18);border-radius:8px;padding:7px 9px;font-size:10px}
 .threat-row b{display:block;color:#eef4ff;font-size:10px}.threat-row small{color:var(--muted);font-size:9px}
 .t-badge{padding:2px 7px;border-radius:5px;font-size:9px;background:rgba(16,185,129,0.14);border:1px solid rgba(16,185,129,0.35);color:#6ee7b7}
-.hud-dock{position:fixed;bottom:0;left:0;right:0;z-index:18;background:rgba(4,9,20,0.95);backdrop-filter:blur(12px);border-top:1px solid var(--line);padding:8px 18px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:14px}
+.hud-dock{position:fixed;bottom:0;left:0;right:0;z-index:18;background:rgba(4,9,20,0.96);backdrop-filter:blur(12px);border-top:1px solid var(--line);padding:8px 18px;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:14px}
 .dock-group{display:flex;align-items:center;gap:18px;flex-wrap:wrap}.dock-group.end{justify-content:flex-end}
 .dock-metric small{display:block;font-size:8px;letter-spacing:1px;color:var(--muted)}.dock-metric b{font-size:13px;color:#fff}
 .dock-center-btn{width:46px;height:46px;clip-path:polygon(50% 0%, 95% 25%, 95% 75%, 50% 100%, 5% 75%, 5% 25%);background:linear-gradient(135deg,var(--cyan),var(--purple));border:0;color:#030814;font-weight:900;font-size:18px;display:grid;place-items:center;box-shadow:0 0 22px rgba(0,229,255,0.55);transition:.2s}
 .dock-center-btn:hover{transform:scale(1.08)}
-.btn{border:1px solid rgba(0,229,255,0.32);background:rgba(10,22,44,0.9);padding:8px 13px;border-radius:8px;color:var(--text);font-size:11px;transition:.16s}
+.btn{border:1px solid rgba(0,229,255,0.32);background:rgba(10,22,44,0.92);padding:8px 13px;border-radius:8px;color:var(--text);font-size:11px;transition:.16s}
 .btn:hover{border-color:var(--cyan);box-shadow:0 0 12px rgba(0,229,255,0.25)}
 .btn.primary{border:0;background:linear-gradient(110deg,var(--cyan),#3b82f6);color:#030814;font-weight:800;box-shadow:0 0 16px rgba(0,229,255,0.35)}
 .btn.danger{border-color:rgba(244,63,94,0.45);color:#fda4af}
-.mini{background:rgba(14,28,54,0.9);border:1px solid rgba(0,229,255,0.25);color:#dbeafe;border-radius:6px;padding:4px 8px;font-size:10px}
+.mini{background:rgba(14,28,54,0.92);border:1px solid rgba(0,229,255,0.25);color:#dbeafe;border-radius:6px;padding:5px 8px;font-size:10px}
 .mini:hover{border-color:var(--cyan);color:#fff}.mini.cyan{border-color:rgba(0,229,255,0.5);color:var(--cyan)}.mini.red{border-color:rgba(244,63,94,0.45);color:#fda4af}
 .toolbar{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;flex-wrap:wrap}
 .input,.select,.textarea{background:rgba(4,10,22,0.92);border:1px solid rgba(0,229,255,0.25);color:var(--text);padding:8px 11px;border-radius:8px;outline:none}
@@ -969,19 +949,19 @@ th{color:var(--cyan);background:rgba(6,14,30,0.9);font-size:10px;letter-spacing:
 <body>
 
 <header class="hud-top">
-  <div class="brand">
+  <div class="brand" data-route="/price-in/dashboard">
     <div class="hex-logo">N</div>
     <div class="brand-title">
       <b>NEXUS</b>
-      <small>TCP PROXY · MULTI-PROTOCOL CORE</small>
+      <small>TCP PROXY · ADVANCED ROUTER</small>
     </div>
   </div>
   <nav class="hud-tabs">
-    <button class="active" data-view="dashboard">DASHBOARD · داشبورد</button>
-    <button data-view="users">ANALYTICS · کاربران</button>
-    <button data-view="servers">SYSTEMS · TCP Proxy و نودها</button>
-    <button data-view="shield">NETWORK · سپر استتار</button>
-    <button data-view="settings">CONFIG · هسته و بکاپ</button>
+    <button data-route="/price-in/dashboard" data-view="dashboard">DASHBOARD · داشبورد</button>
+    <button data-route="/price-in/users" data-view="users">USERS · کاربران</button>
+    <button data-route="/price-in/systems" data-view="servers">SYSTEMS · TCP Proxy</button>
+    <button data-route="/price-in/network" data-view="shield">NETWORK · سپر استتار</button>
+    <button data-route="/price-in/config" data-view="settings">CONFIG · هسته و بکاپ</button>
   </nav>
   <div class="hud-right">
     <button class="hud-icon-btn" id="syncBtn" title="همگام‌سازی">↻</button>
@@ -993,23 +973,32 @@ th{color:var(--cyan);background:rgba(6,14,30,0.9);font-size:10px;letter-spacing:
   </div>
 </header>
 
+<div class="route-bar">
+  <div>مسیر فعال روتر: <span class="crumb-path" id="routeDisplay">/price-in/dashboard</span></div>
+  <div style="display:flex;gap:6px">
+    <button class="mini" data-route="/price-in/users">مدیریت کاربران</button>
+    <button class="mini cyan" data-route="/price-in/systems">تنظیم TCP Proxy</button>
+  </div>
+</div>
+
 <div class="hud-shell">
   <aside class="rail">
-    <button class="active" data-view="dashboard" title="داشبورد">▦</button>
-    <button data-view="users" title="کاربران">♙</button>
-    <button data-view="servers" title="TCP Proxy و سرورها">◈</button>
-    <button data-view="shield" title="سپر امنیتی">🛡</button>
-    <button data-view="settings" title="تنظیمات">⚙</button>
+    <button data-route="/price-in/dashboard" data-view="dashboard" title="داشبورد">▦</button>
+    <button data-route="/price-in/users" data-view="users" title="کاربران">♙</button>
+    <button data-route="/price-in/systems" data-view="servers" title="TCP Proxy و سرورها">◈</button>
+    <button data-route="/price-in/network" data-view="shield" title="سپر امنیتی">🛡</button>
+    <button data-route="/price-in/config" data-view="settings" title="تنظیمات">⚙</button>
   </aside>
 
   <main class="workspace">
+    <!-- VIEW: DASHBOARD -->
     <section class="view active" id="view-dashboard">
       <div class="banner-tcp">
         <div>
-          <b style="color:var(--cyan)">⚡ وضعیت Railway TCP Proxy (پورت داخلی ${TCP_PORT}):</b>
-          <span id="tcpBannerText" class="mono" style="margin-right:8px;color:#fff">تنظیم نشده — آدرس TCP Proxy را در تب SYSTEMS وارد کنید</span>
+          <b style="color:var(--cyan)">⚡ وضعیت Railway TCP Proxy (پورت داخلی __TCP_PORT__):</b>
+          <span id="tcpBannerText" class="mono" style="margin-right:8px;color:#fff">در حال بررسی...</span>
         </div>
-        <button class="mini cyan" data-go="servers">تنظیم آدرس TCP Proxy</button>
+        <button class="mini cyan" data-route="/price-in/systems">تنظیم آدرس TCP Proxy</button>
       </div>
 
       <div class="hud-grid-3">
@@ -1033,12 +1022,12 @@ th{color:var(--cyan);background:rgba(6,14,30,0.9);font-size:10px;letter-spacing:
           <div class="mini-4">
             <div class="mini-stat"><small>USERS</small><b id="ovUsers">1</b></div>
             <div class="mini-stat"><small>ACTIVE</small><b id="ovActive">1</b></div>
-            <div class="mini-stat"><small>TCP PORT</small><b>${TCP_PORT}</b></div>
+            <div class="mini-stat"><small>TCP PORT</small><b>__TCP_PORT__</b></div>
             <div class="mini-stat"><small>API PING</small><b id="ovLat">--ms</b></div>
           </div>
           <div class="box-head" style="margin-bottom:8px">
             <div><h2 style="font-size:11px">ACTIVE PROCESSES · اشتراک‌های فعال</h2></div>
-            <button class="mini cyan" data-go="users">مدیریت همه</button>
+            <button class="mini cyan" data-route="/price-in/users">مدیریت همه</button>
           </div>
           <div class="proc-list" id="procList"></div>
         </div>
@@ -1070,7 +1059,7 @@ th{color:var(--cyan);background:rgba(6,14,30,0.9);font-size:10px;letter-spacing:
             </svg>
           </div>
           <div class="net-kpis">
-            <div class="nkpi"><small>RAW TCP PROTOCOLS</small><strong>VLESS · Trojan · SS</strong><span>Port ${TCP_PORT} Active</span></div>
+            <div class="nkpi"><small>RAW TCP PROTOCOLS</small><strong>VLESS · Trojan · SS</strong><span>Port __TCP_PORT__ Active</span></div>
             <div class="nkpi"><small>WS TLS FALLBACK</small><strong>VLESS · Trojan</strong><span>Port 443 HTTPS</span></div>
             <div class="nkpi"><small>DATA TRANSFER</small><strong id="kpiTraffic">0.00 GB</strong><span>Metered</span></div>
             <div class="nkpi"><small>CAMOUFLAGE</small><strong>hCaptcha</strong><span>Root Proxied</span></div>
@@ -1092,25 +1081,26 @@ th{color:var(--cyan);background:rgba(6,14,30,0.9);font-size:10px;letter-spacing:
           <div class="shield-stage">
             <div class="shield-ring"><div class="shield-core">🛡</div></div>
             <div class="sec-level">
-              <small>CIPHER & STEALTH</small>
+              <small>CIPHER &amp; STEALTH</small>
               <strong>AEAD-GCM</strong>
               <span>MULTI-PROTOCOL ENGINE</span>
             </div>
           </div>
           <div class="box-head" style="margin-bottom:8px">
             <div><h2 style="font-size:11px">THREAT DETECTION · رویدادهای زنده</h2></div>
-            <button class="mini" data-go="shield">تنظیمات سپر</button>
+            <button class="mini" data-route="/price-in/network">تنظیمات سپر</button>
           </div>
           <div class="threat-list" id="threatList"></div>
         </div>
       </div>
     </section>
 
+    <!-- VIEW: USERS -->
     <section class="view" id="view-users">
       <div class="cyber-box">
         <div class="toolbar">
           <div>
-            <h2 style="margin:0;font-size:14px">مدیریت کاربران و پروتکل‌ها</h2>
+            <h2 style="margin:0;font-size:14px">مدیریت کاربران و پروتکل‌ها (/price-in/users)</h2>
             <p style="margin:3px 0 0;font-size:10px;color:var(--muted)">گزینه ALL تمام پروتکل‌های VLESS، Trojan و Shadowsocks را روی TCP Proxy و WS خروجی می‌دهد</p>
           </div>
           <div style="display:flex;gap:7px;flex-wrap:wrap">
@@ -1128,18 +1118,19 @@ th{color:var(--cyan);background:rgba(6,14,30,0.9);font-size:10px;letter-spacing:
       </div>
     </section>
 
+    <!-- VIEW: SYSTEMS / SERVERS -->
     <section class="view" id="view-servers">
       <div class="cyber-box" style="margin-bottom:14px">
         <div class="toolbar">
           <div>
-            <h2 style="margin:0;font-size:14px">تنظیمات اصلی Railway TCP Proxy</h2>
-            <p style="margin:3px 0 0;font-size:10px;color:var(--muted)">در Railway وارد Settings → Networking → TCP Proxy شوید، پورت ${TCP_PORT} را وارد کنید و آدرس ساخته‌شده (مثل monorail.proxy.rlwy.net:45123) را اینجا بزنید:</p>
+            <h2 style="margin:0;font-size:14px">تنظیمات اصلی Railway TCP Proxy (/price-in/systems)</h2>
+            <p style="margin:3px 0 0;font-size:10px;color:var(--muted)">در Railway وارد Settings → Networking → TCP Proxy شوید، پورت __TCP_PORT__ را وارد کنید و آدرس ساخته‌شده را اینجا بزنید:</p>
           </div>
           <button class="btn primary" id="saveTcpGlobalBtn">💾 ذخیره TCP Proxy</button>
         </div>
         <div class="two-col">
           <div class="field"><label>آدرس عمومی TCP Proxy در Railway (Host:Port)</label><input class="input mono" id="globalTcpInput" placeholder="monorail.proxy.rlwy.net:45123"></div>
-          <div class="field"><label>پورت داخلی کانتینر (Internal Container Port)</label><input class="input mono" value="${TCP_PORT}" readonly></div>
+          <div class="field"><label>پورت داخلی کانتینر (Internal Container Port)</label><input class="input mono" value="__TCP_PORT__" readonly></div>
         </div>
       </div>
 
@@ -1155,17 +1146,18 @@ th{color:var(--cyan);background:rgba(6,14,30,0.9);font-size:10px;letter-spacing:
       </div>
     </section>
 
+    <!-- VIEW: NETWORK / SHIELD -->
     <section class="view" id="view-shield">
       <div class="cyber-box purple">
         <div class="toolbar">
           <div>
-            <h2 style="margin:0;font-size:14px">تنظیمات استتار و تونل پشتیبان WebSocket</h2>
-            <p style="margin:3px 0 0;font-size:10px;color:var(--muted)">مسیر / سایت www.hcaptcha.com را پروکسی می‌کند و پنل فقط از /price-in باز می‌شود</p>
+            <h2 style="margin:0;font-size:14px">تنظیمات استتار و تونل پشتیبان WebSocket (/price-in/network)</h2>
+            <p style="margin:3px 0 0;font-size:10px;color:var(--muted)">مسیر / سایت www.hcaptcha.com را پروکسی می‌کند و پنل از زیرمسیرهای /price-in/* باز می‌شود</p>
           </div>
           <button class="btn primary" id="saveShieldBtn">💾 ذخیره تنظیمات</button>
         </div>
         <div class="two-col">
-          <div class="field"><label>دامنه SNI / Host برای WS</label><input class="input mono" id="shSni" placeholder="${safeHost}"></div>
+          <div class="field"><label>دامنه SNI / Host برای WS</label><input class="input mono" id="shSni" placeholder="__SAFE_HOST__"></div>
           <div class="field"><label>مسیر تونل WebSocket (WS Path)</label><input class="input mono" id="shPath" placeholder="/api/v2/telemetry/sync"></div>
           <div class="field"><label>اثر انگشت مرورگر (uTLS Fingerprint)</label>
             <select class="select" id="shFp"><option value="chrome">chrome (پیشنهادی)</option><option value="firefox">firefox</option><option value="safari">safari</option><option value="ios">ios</option><option value="randomized">randomized</option></select>
@@ -1179,10 +1171,11 @@ th{color:var(--cyan);background:rgba(6,14,30,0.9);font-size:10px;letter-spacing:
       </div>
     </section>
 
+    <!-- VIEW: CONFIG / SETTINGS -->
     <section class="view" id="view-settings">
       <div class="cyber-box">
         <div class="toolbar">
-          <div><h2 style="margin:0;font-size:14px">تنظیمات سیستم و پشتیبان‌گیری</h2><p style="margin:3px 0 0;font-size:10px;color:var(--muted)">ذخیره‌سازی فایل JSON روی دیسک/والیوم Railway</p></div>
+          <div><h2 style="margin:0;font-size:14px">تنظیمات سیستم و پشتیبان‌گیری (/price-in/config)</h2><p style="margin:3px 0 0;font-size:10px;color:var(--muted)">ذخیره‌سازی فایل JSON روی دیسک/والیوم Railway</p></div>
           <span class="badge-pill">RAILWAY ENGINE</span>
         </div>
         <div class="setting-row"><div><b>دانلود بکاپ کامل JSON</b><small style="display:block;color:var(--muted)">خروجی کاربران، نودها و تنظیمات</small></div><button class="mini cyan" id="exportJsonBtn">⇩ دانلود بکاپ</button></div>
@@ -1195,7 +1188,7 @@ th{color:var(--cyan);background:rgba(6,14,30,0.9);font-size:10px;letter-spacing:
 <footer class="hud-dock">
   <div class="dock-group">
     <div class="dock-metric"><small>SYSTEM TIME</small><b class="mono" id="dockTime">--:--:--</b></div>
-    <div class="dock-metric"><small>TCP PROXY PORT</small><b class="mono" style="color:var(--cyan)">${TCP_PORT}</b></div>
+    <div class="dock-metric"><small>TCP PROXY PORT</small><b class="mono" style="color:var(--cyan)">__TCP_PORT__</b></div>
     <div class="dock-metric"><small>PROTOCOLS</small><b>VLESS · Trojan · SS</b></div>
   </div>
   <button class="dock-center-btn" id="dockQuickAdd" title="ایجاد سریع کاربر">＋</button>
@@ -1285,7 +1278,9 @@ function toast(msg) {
 }
 
 function esc(s) {
-  return String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  return String(s == null ? "" : s).replace(/[&<>"']/g, function(c) {
+    return { "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c];
+  });
 }
 
 async function copyText(txt) {
@@ -1351,7 +1346,7 @@ function drawWaveChart() {
     grad.addColorStop(0, fillTop);
     grad.addColorStop(1, "rgba(4,8,18,0)");
     ctx.beginPath();
-    pts.forEach((v, i) => {
+    pts.forEach(function(v, i) {
       const x = (i / (pts.length - 1)) * w;
       const y = h - (v / 100) * (h - 14) - 6;
       if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
@@ -1370,36 +1365,116 @@ function renderWorldNodes() {
   const arcsG = $("mapArcs"), nodesG = $("mapNodes");
   if (!arcsG || !nodesG) return;
   const activeNodes = state.nodes.filter(n => n.active);
-  const coords = activeNodes.map((n, i) => ({
-    x: Number(n.x) || (200 + ((i * 145) % 560)),
-    y: Number(n.y) || (95 + ((i * 47) % 140)),
-    name: n.code || n.name.slice(0, 4)
-  }));
+  const coords = activeNodes.map(function(n, i) {
+    return {
+      x: Number(n.x) || (200 + ((i * 145) % 560)),
+      y: Number(n.y) || (95 + ((i * 47) % 140)),
+      name: n.code || n.name.slice(0, 4)
+    };
+  });
   let arcsHtml = "";
   for (let i = 0; i < coords.length - 1; i++) {
     const a = coords[i], b = coords[i + 1];
-    arcsHtml += \`<path d="M\${a.x},\${a.y} Q\${(a.x + b.x) / 2},\${Math.min(a.y, b.y) - 32} \${b.x},\${b.y}" fill="none" stroke="rgba(0,229,255,0.45)" stroke-width="1.4" stroke-dasharray="4 3"/>\`;
+    arcsHtml += '<path d="M' + a.x + ',' + a.y + ' Q' + ((a.x + b.x) / 2) + ',' + (Math.min(a.y, b.y) - 32) + ' ' + b.x + ',' + b.y + '" fill="none" stroke="rgba(0,229,255,0.45)" stroke-width="1.4" stroke-dasharray="4 3"/>';
   }
   arcsG.innerHTML = arcsHtml;
-  nodesG.innerHTML = coords.map(pt =>
-    \`<circle cx="\${pt.x}" cy="\${pt.y}" r="16" fill="url(#nodeGlow)"/><circle cx="\${pt.x}" cy="\${pt.y}" r="4" fill="#00e5ff" stroke="#ffffff" stroke-width="1.2"/><text x="\${pt.x}" y="\${pt.y - 9}" fill="#e6f4ff" font-size="9" font-family="monospace" text-anchor="middle">\${esc(pt.name)}</text>\`
-  ).join("");
+  nodesG.innerHTML = coords.map(function(pt) {
+    return '<circle cx="' + pt.x + '" cy="' + pt.y + '" r="16" fill="url(#nodeGlow)"/><circle cx="' + pt.x + '" cy="' + pt.y + '" r="4" fill="#00e5ff" stroke="#ffffff" stroke-width="1.2"/><text x="' + pt.x + '" y="' + (pt.y - 9) + '" fill="#e6f4ff" font-size="9" font-family="monospace" text-anchor="middle">' + esc(pt.name) + '</text>';
+  }).join("");
 }
+
+// --- Advanced SPA Router for /price-in/* ---
+const ROUTE_VIEW_MAP = {
+  "": "dashboard",
+  "dashboard": "dashboard",
+  "users": "users",
+  "systems": "servers",
+  "servers": "servers",
+  "network": "shield",
+  "shield": "shield",
+  "config": "settings",
+  "settings": "settings"
+};
+
+function navigateTo(routePath, pushHistory = true) {
+  let cleanPath = String(routePath || "/price-in/dashboard").split("?")[0];
+  if (!cleanPath.startsWith("/price-in")) {
+    cleanPath = "/price-in/" + cleanPath.replace(/^\/+/, "");
+  }
+  const subPath = cleanPath.replace(/^\/price-in\/?/, "").replace(/\/+$/, "");
+  const segments = subPath ? subPath.split("/") : [];
+  const head = (segments[0] || "dashboard").toLowerCase();
+
+  // Deep-link support: /price-in/sub/:userId or /price-in/user/:userId
+  if (head === "sub" && segments[1]) {
+    activateView("users");
+    if (state.users && state.users.length) openSubModal(segments[1]);
+  } else if (head === "user" && segments[1]) {
+    activateView("users");
+    const targetU = (state.users || []).find(x => x.id === segments[1]);
+    if (targetU) openUserModal(targetU);
+  } else {
+    const viewName = ROUTE_VIEW_MAP[head] || "dashboard";
+    activateView(viewName);
+  }
+
+  $("routeDisplay").textContent = cleanPath;
+  document.querySelectorAll("[data-route]").forEach(function(el) {
+    const elRoute = el.getAttribute("data-route");
+    el.classList.toggle("active", elRoute === cleanPath);
+  });
+
+  if (pushHistory && location.pathname !== cleanPath) {
+    try {
+      history.pushState({ route: cleanPath }, "", cleanPath);
+    } catch (e) {}
+  }
+}
+
+function activateView(v) {
+  document.querySelectorAll(".view").forEach(function(x) {
+    x.classList.toggle("active", x.id === "view-" + v);
+  });
+  document.querySelectorAll("[data-view]").forEach(function(x) {
+    x.classList.toggle("active", x.dataset.view === v);
+  });
+  if (v === "dashboard") setTimeout(drawWaveChart, 50);
+}
+
+window.addEventListener("popstate", function() {
+  navigateTo(location.pathname, false);
+});
 
 async function loadFromServer() {
   const t0 = performance.now();
-  const res = await fetch("/api/state", { headers: { "X-Admin-Key": savedAdminKey } });
-  if (res.status === 401) { $("authModal").classList.add("show"); return; }
-  state = await res.json();
-  const ms = Math.max(1, Math.round(performance.now() - t0));
-  $("ovLat").textContent = ms + "ms";
-  $("dockLatency").textContent = ms + " ms";
-  renderAll();
+  try {
+    const res = await fetch("/api/state", { headers: { "X-Admin-Key": savedAdminKey } });
+    if (res.status === 401) {
+      $("authModal").classList.add("show");
+      return;
+    }
+    state = await res.json();
+    const ms = Math.max(1, Math.round(performance.now() - t0));
+    $("ovLat").textContent = ms + "ms";
+    $("dockLatency").textContent = ms + " ms";
+    renderAll();
+    // Re-evaluate deep-link routes after state arrives
+    if (location.pathname.startsWith("/price-in/sub/") || location.pathname.startsWith("/price-in/user/")) {
+      navigateTo(location.pathname, false);
+    }
+  } catch (err) {
+    toast("خطا در دریافت اطلاعات از سرور");
+  }
 }
 
 async function pushToServer(logTitle, logDetail, statusBadge) {
   if (logTitle) {
-    state.logs.unshift({ title: logTitle, detail: logDetail || "", time: new Date().toLocaleTimeString("fa-IR"), status: statusBadge || "Synced" });
+    state.logs.unshift({
+      title: logTitle,
+      detail: logDetail || "",
+      time: new Date().toLocaleTimeString("fa-IR"),
+      status: statusBadge || "Synced"
+    });
     state.logs = state.logs.slice(0, 35);
   }
   const t0 = performance.now();
@@ -1408,7 +1483,10 @@ async function pushToServer(logTitle, logDetail, statusBadge) {
     headers: { "Content-Type": "application/json", "X-Admin-Key": savedAdminKey },
     body: JSON.stringify(state)
   });
-  if (res.status === 401) { $("authModal").classList.add("show"); return; }
+  if (res.status === 401) {
+    $("authModal").classList.add("show");
+    return;
+  }
   const ms = Math.max(1, Math.round(performance.now() - t0));
   $("ovLat").textContent = ms + "ms";
   $("dockLatency").textContent = ms + " ms";
@@ -1416,7 +1494,12 @@ async function pushToServer(logTitle, logDetail, statusBadge) {
 }
 
 function closeModals() {
-  document.querySelectorAll(".modal-bg").forEach(m => { if (m.id !== "authModal") m.classList.remove("show"); });
+  document.querySelectorAll(".modal-bg").forEach(function(m) {
+    if (m.id !== "authModal") m.classList.remove("show");
+  });
+  if (location.pathname.startsWith("/price-in/sub/") || location.pathname.startsWith("/price-in/user/")) {
+    navigateTo("/price-in/users", true);
+  }
 }
 
 function renderAll() {
@@ -1434,32 +1517,58 @@ function renderAll() {
     $("tcpBannerText").textContent = "تنظیم نشده — آدرس TCP Proxy را در تب SYSTEMS وارد کنید";
   }
 
-  $("procList").innerHTML = state.users.slice(0, 5).map(u => {
+  $("procList").innerHTML = state.users.slice(0, 5).map(function(u) {
     const pct = Math.min(100, Math.round(((Number(u.used) || 0) / Math.max(1, Number(u.quota) || 1)) * 100));
-    return \`<div class="proc-item"><div class="proc-top"><b>\${esc(u.name)} <span style="color:var(--muted);font-weight:400">[\${esc((u.protocol || "all").toUpperCase())}]</span></b><span>\${(Number(u.used) || 0).toFixed(1)}/\${u.quota} GB</span></div><div class="proc-bar"><i style="width:\${Math.max(6, pct)}%"></i></div></div>\`;
+    return '<div class="proc-item"><div class="proc-top"><b>' + esc(u.name) + ' <span style="color:var(--muted);font-weight:400">[' + esc((u.protocol || "all").toUpperCase()) + ']</span></b><span>' + (Number(u.used) || 0).toFixed(1) + '/' + u.quota + ' GB</span></div><div class="proc-bar"><i style="width:' + Math.max(6, pct) + '%"></i></div></div>';
   }).join("") || '<div style="color:var(--muted);font-size:10px">کاربری ثبت نشده است</div>';
 
-  $("threatList").innerHTML = state.logs.slice(0, 5).map(l =>
-    \`<div class="threat-row"><div><b>\${esc(l.title)}</b><small>\${esc(l.detail)} · \${esc(l.time)}</small></div><span class="t-badge">\${esc(l.status || "Active")}</span></div>\`
-  ).join("") || '<div style="color:var(--muted);font-size:10px">رویدادی ثبت نشده است</div>';
+  $("threatList").innerHTML = state.logs.slice(0, 5).map(function(l) {
+    return '<div class="threat-row"><div><b>' + esc(l.title) + '</b><small>' + esc(l.detail) + ' · ' + esc(l.time) + '</small></div><span class="t-badge">' + esc(l.status || "Active") + '</span></div>';
+  }).join("") || '<div style="color:var(--muted);font-size:10px">رویدادی ثبت نشده است</div>';
 
   renderWorldNodes();
   drawWaveChart();
 
   const q = ($("search").value || "").toLowerCase();
   const f = $("statusFilter").value;
-  const filtered = state.users.filter(u =>
-    (u.name.toLowerCase().includes(q) || (u.uuid || "").toLowerCase().includes(q)) &&
-    (f === "all" || (f === "on" ? u.on : !u.on))
-  );
-  $("usersRows").innerHTML = filtered.map(u =>
-    \`<tr><td><b>\${esc(u.name)}</b> <span class="mono" style="font-size:9px;color:var(--muted)">(\${esc(u.id)})</span></td><td><span class="tag proto">\${esc(u.protocol || "all")}</span></td><td class="mono" style="font-size:10px">\${esc((u.uuid || "").slice(0, 14))}...</td><td>\${u.quota} GB</td><td>\${(Number(u.used) || 0).toFixed(2)} GB</td><td>\${u.days} روز</td><td><span class="tag \${u.on ? 'ok' : 'off'}">\${u.on ? 'فعال' : 'غیرفعال'}</span></td><td style="display:flex;gap:5px"><button class="mini cyan" data-act="sub" data-id="\${esc(u.id)}">🔗 اشتراک</button><button class="mini" data-act="edit-user" data-id="\${esc(u.id)}">ویرایش</button><button class="mini" data-act="reset-usage" data-id="\${esc(u.id)}">ریست حجم</button><button class="mini" data-act="toggle-user" data-id="\${esc(u.id)}">\${u.on ? 'قطع' : 'وصل'}</button><button class="mini red" data-act="del-user" data-id="\${esc(u.id)}">حذف</button></td></tr>\`
-  ).join("") || '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:20px">کاربری یافت نشد</td></tr>';
+  const filtered = state.users.filter(function(u) {
+    return (u.name.toLowerCase().includes(q) || (u.uuid || "").toLowerCase().includes(q)) &&
+      (f === "all" || (f === "on" ? u.on : !u.on));
+  });
+  $("usersRows").innerHTML = filtered.map(function(u) {
+    return '<tr>' +
+      '<td><b>' + esc(u.name) + '</b> <span class="mono" style="font-size:9px;color:var(--muted)">(' + esc(u.id) + ')</span></td>' +
+      '<td><span class="tag proto">' + esc(u.protocol || "all") + '</span></td>' +
+      '<td class="mono" style="font-size:10px">' + esc((u.uuid || "").slice(0, 14)) + '...</td>' +
+      '<td>' + u.quota + ' GB</td>' +
+      '<td>' + (Number(u.used) || 0).toFixed(2) + ' GB</td>' +
+      '<td>' + u.days + ' روز</td>' +
+      '<td><span class="tag ' + (u.on ? 'ok' : 'off') + '">' + (u.on ? 'فعال' : 'غیرفعال') + '</span></td>' +
+      '<td style="display:flex;gap:5px">' +
+        '<button class="mini cyan" data-act="sub" data-id="' + esc(u.id) + '">🔗 اشتراک</button>' +
+        '<button class="mini" data-act="edit-user" data-id="' + esc(u.id) + '">ویرایش</button>' +
+        '<button class="mini" data-act="reset-usage" data-id="' + esc(u.id) + '">ریست حجم</button>' +
+        '<button class="mini" data-act="toggle-user" data-id="' + esc(u.id) + '">' + (u.on ? 'قطع' : 'وصل') + '</button>' +
+        '<button class="mini red" data-act="del-user" data-id="' + esc(u.id) + '">حذف</button>' +
+      '</td>' +
+    '</tr>';
+  }).join("") || '<tr><td colspan="8" style="text-align:center;color:var(--muted);padding:20px">کاربری یافت نشد</td></tr>';
 
   $("globalTcpInput").value = state.tcpProxyEndpoint || "";
-  $("serverCards").innerHTML = state.nodes.map(n => {
+  $("serverCards").innerHTML = state.nodes.map(function(n) {
     const effTcp = n.tcpEndpoint || state.tcpProxyEndpoint || "تنظیم نشده";
-    return \`<div class="node-card"><div style="display:flex;justify-content:space-between;align-items:center"><div><b>\${esc(n.flag)} \${esc(n.name)}</b><div class="mono" style="font-size:10px;color:var(--cyan);margin-top:3px">TCP Proxy: \${esc(effTcp)}</div></div><span class="tag \${n.active ? 'ok' : 'off'}">\${n.active ? 'فعال در ساب' : 'مخفی'}</span></div><div class="mono" style="font-size:10px;color:var(--muted);margin-top:6px">WS Host: \${esc(n.address === "auto" ? location.hostname : n.address)}:\${n.port}</div><div style="display:flex;gap:6px;margin-top:10px"><button class="mini" data-act="edit-node" data-id="\${esc(n.id)}">ویرایش</button><button class="mini" data-act="toggle-node" data-id="\${esc(n.id)}">\${n.active ? 'مخفی' : 'نمایش'}</button><button class="mini red" data-act="del-node" data-id="\${esc(n.id)}">حذف</button></div></div>\`;
+    return '<div class="node-card">' +
+      '<div style="display:flex;justify-content:space-between;align-items:center">' +
+        '<div><b>' + esc(n.flag) + ' ' + esc(n.name) + '</b><div class="mono" style="font-size:10px;color:var(--cyan);margin-top:3px">TCP Proxy: ' + esc(effTcp) + '</div></div>' +
+        '<span class="tag ' + (n.active ? 'ok' : 'off') + '">' + (n.active ? 'فعال در ساب' : 'مخفی') + '</span>' +
+      '</div>' +
+      '<div class="mono" style="font-size:10px;color:var(--muted);margin-top:6px">WS Host: ' + esc(n.address === "auto" ? location.hostname : n.address) + ':' + n.port + '</div>' +
+      '<div style="display:flex;gap:6px;margin-top:10px">' +
+        '<button class="mini" data-act="edit-node" data-id="' + esc(n.id) + '">ویرایش</button>' +
+        '<button class="mini" data-act="toggle-node" data-id="' + esc(n.id) + '">' + (n.active ? 'مخفی' : 'نمایش') + '</button>' +
+        '<button class="mini red" data-act="del-node" data-id="' + esc(n.id) + '">حذف</button>' +
+      '</div>' +
+    '</div>';
   }).join("");
 
   $("shSni").value = state.stealth.sni || location.hostname;
@@ -1474,18 +1583,23 @@ async function openSubModal(uid) {
   if (!u) return;
   currentSubUser = u;
   const subUrl = location.origin + "/sub/" + u.subToken;
-  $("sModalTitle").textContent = "کانفیگ‌های چندپروتکله: " + u.name;
+  $("sModalTitle").textContent = "لینک اشتراک چندپروتکله: " + u.name;
   $("subUrlBox").textContent = subUrl;
   drawQrVisual(subUrl);
 
+  try {
+    history.pushState({ route: "/price-in/sub/" + u.id }, "", "/price-in/sub/" + u.id);
+    $("routeDisplay").textContent = "/price-in/sub/" + u.id;
+  } catch (e) {}
+
   const res = await fetch("/sub/" + u.subToken + "?raw=1");
   const rawTxt = await res.text();
-  const lines = rawTxt.split("\n").map(x => x.trim()).filter(Boolean);
+  const lines = rawTxt.split(String.fromCharCode(10)).map(x => x.trim()).filter(Boolean);
   window._subLinks = lines;
 
-  $("singleLinksList").innerHTML = lines.map((uri, idx) => {
+  $("singleLinksList").innerHTML = lines.map(function(uri, idx) {
     const hashPart = decodeURIComponent(uri.split("#")[1] || ("Config #" + (idx + 1)));
-    return \`<div style="display:flex;align-items:center;justify-content:space-between;background:#040a18;padding:7px 10px;border-radius:7px;border:1px solid rgba(0,229,255,0.2)"><span>\${esc(hashPart)}</span><button class="mini cyan" data-act="copy-single" data-idx="\${idx}">کپی لینک</button></div>\`;
+    return '<div style="display:flex;align-items:center;justify-content:space-between;background:#040a18;padding:7px 10px;border-radius:7px;border:1px solid rgba(0,229,255,0.2)"><span>' + esc(hashPart) + '</span><button class="mini cyan" data-act="copy-single" data-idx="' + idx + '">کپی لینک</button></div>';
   }).join("") || '<div style="color:var(--muted)">ابتدا آدرس TCP Proxy یا نود فعال تنظیم کنید</div>';
 
   $("subModal").classList.add("show");
@@ -1513,46 +1627,71 @@ function openNodeModal(n) {
   $("nodeModal").classList.add("show");
 }
 
-function go(v) {
-  document.querySelectorAll(".view").forEach(x => x.classList.toggle("active", x.id === "view-" + v));
-  document.querySelectorAll("[data-view]").forEach(x => x.classList.toggle("active", x.dataset.view === v));
-  if (v === "dashboard") setTimeout(drawWaveChart, 50);
-}
-
-document.addEventListener("click", async e => {
+document.addEventListener("click", async function(e) {
   if (e.target.closest("[data-close-modal]") || (e.target.classList.contains("modal-bg") && e.target.id !== "authModal")) {
-    closeModals(); return;
+    closeModals();
+    return;
   }
-  const navBtn = e.target.closest("[data-view]");
-  if (navBtn) { go(navBtn.dataset.view); return; }
-  const goBtn = e.target.closest("[data-go]");
-  if (goBtn) { go(goBtn.dataset.go); return; }
+
+  const routeBtn = e.target.closest("[data-route]");
+  if (routeBtn) {
+    navigateTo(routeBtn.getAttribute("data-route"), true);
+    return;
+  }
 
   const actBtn = e.target.closest("[data-act]");
   if (!actBtn) return;
   const act = actBtn.dataset.act, id = actBtn.dataset.id;
 
-  if (act === "sub") openSubModal(id);
-  else if (act === "copy-single") { const i = Number(actBtn.dataset.idx); if (window._subLinks[i]) copyText(window._subLinks[i]); }
-  else if (act === "edit-user") openUserModal(state.users.find(x => x.id === id));
-  else if (act === "reset-usage") { const u = state.users.find(x => x.id === id); if (u) { u.used = 0; await pushToServer("Quota Reset", u.name, "Reset"); toast("حجم مصرفی ریست شد"); } }
-  else if (act === "toggle-user") { const u = state.users.find(x => x.id === id); if (u) { u.on = !u.on; await pushToServer("User Status", u.name, u.on ? "Active" : "Blocked"); } }
-  else if (act === "del-user") { state.users = state.users.filter(x => x.id !== id); await pushToServer("User Deleted", id, "Removed"); toast("کاربر حذف شد"); }
-  else if (act === "edit-node") openNodeModal(state.nodes.find(x => x.id === id));
-  else if (act === "toggle-node") { const n = state.nodes.find(x => x.id === id); if (n) { n.active = !n.active; await pushToServer("Node Visibility", n.name, n.active ? "Online" : "Hidden"); } }
-  else if (act === "del-node") { state.nodes = state.nodes.filter(x => x.id !== id); await pushToServer("Node Removed", id, "Removed"); }
+  if (act === "sub") {
+    openSubModal(id);
+  } else if (act === "copy-single") {
+    const i = Number(actBtn.dataset.idx);
+    if (window._subLinks[i]) copyText(window._subLinks[i]);
+  } else if (act === "edit-user") {
+    openUserModal(state.users.find(x => x.id === id));
+  } else if (act === "reset-usage") {
+    const u = state.users.find(x => x.id === id);
+    if (u) {
+      u.used = 0;
+      await pushToServer("Quota Reset", u.name, "Reset");
+      toast("حجم مصرفی ریست شد");
+    }
+  } else if (act === "toggle-user") {
+    const u = state.users.find(x => x.id === id);
+    if (u) {
+      u.on = !u.on;
+      await pushToServer("User Status", u.name, u.on ? "Active" : "Blocked");
+      toast("وضعیت کاربر تغییر کرد");
+    }
+  } else if (act === "del-user") {
+    state.users = state.users.filter(x => x.id !== id);
+    await pushToServer("User Deleted", id, "Removed");
+    toast("کاربر حذف شد");
+  } else if (act === "edit-node") {
+    openNodeModal(state.nodes.find(x => x.id === id));
+  } else if (act === "toggle-node") {
+    const n = state.nodes.find(x => x.id === id);
+    if (n) {
+      n.active = !n.active;
+      await pushToServer("Node Visibility", n.name, n.active ? "Online" : "Hidden");
+    }
+  } else if (act === "del-node") {
+    state.nodes = state.nodes.filter(x => x.id !== id);
+    await pushToServer("Node Removed", id, "Removed");
+  }
 });
 
-$("copySubBtn").onclick = () => copyText($("subUrlBox").textContent);
-$("copyRawConfigsBtn").onclick = () => copyText((window._subLinks || []).join("\n"));
+$("copySubBtn").onclick = function() { copyText($("subUrlBox").textContent); };
+$("copyRawConfigsBtn").onclick = function() { copyText((window._subLinks || []).join(String.fromCharCode(10))); };
 
-$("saveTcpGlobalBtn").onclick = async () => {
+$("saveTcpGlobalBtn").onclick = async function() {
   state.tcpProxyEndpoint = $("globalTcpInput").value.trim();
   await pushToServer("TCP Proxy Updated", state.tcpProxyEndpoint || "Cleared", "TCP");
   toast("آدرس TCP Proxy ذخیره شد ✓");
 };
 
-$("saveUserBtn").onclick = async () => {
+$("saveUserBtn").onclick = async function() {
   const name = $("fName").value.trim();
   const protocol = $("fProto").value;
   const customUuid = $("fUuid").value.trim().toLowerCase();
@@ -1584,7 +1723,7 @@ $("saveUserBtn").onclick = async () => {
   toast("کاربر ذخیره شد ✓");
 };
 
-$("saveNodeBtn").onclick = async () => {
+$("saveNodeBtn").onclick = async function() {
   const flag = $("nFlag").value.trim() || "🌐";
   const name = $("nName").value.trim();
   const tcpEndpoint = $("nTcp").value.trim();
@@ -1598,7 +1737,7 @@ $("saveNodeBtn").onclick = async () => {
   toast("نود ذخیره شد");
 };
 
-$("saveShieldBtn").onclick = async () => {
+$("saveShieldBtn").onclick = async function() {
   state.stealth.sni = $("shSni").value.trim();
   state.stealth.path = $("shPath").value.trim() || "/api/v2/telemetry/sync";
   state.stealth.fp = $("shFp").value;
@@ -1611,37 +1750,45 @@ $("saveShieldBtn").onclick = async () => {
   toast("تنظیمات ذخیره شد ✓");
 };
 
-$("authUnlockBtn").onclick = async () => {
+$("authUnlockBtn").onclick = async function() {
   savedAdminKey = $("authPassInput").value.trim();
   try { localStorage.setItem("nexus_admin_key", savedAdminKey); } catch(e) {}
   $("authModal").classList.remove("show");
   await loadFromServer();
 };
 
-$("add").onclick = $("quickAdd").onclick = $("dockQuickAdd").onclick = () => openUserModal(null);
-$("addNodeBtn").onclick = () => openNodeModal(null);
+$("add").onclick = $("quickAdd").onclick = $("dockQuickAdd").onclick = function() { openUserModal(null); };
+$("addNodeBtn").onclick = function() { openNodeModal(null); };
 $("search").oninput = renderAll;
 $("statusFilter").onchange = renderAll;
 $("syncBtn").onclick = loadFromServer;
 
-$("exportJsonBtn").onclick = () => {
+$("exportJsonBtn").onclick = function() {
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([JSON.stringify(state, null, 2)], { type: "application/json" }));
   a.download = "nexus-tcp-backup.json";
   a.click();
 };
-$("resetKvBtn").onclick = async () => {
+$("resetKvBtn").onclick = async function() {
   await fetch("/api/reset", { method: "POST", headers: { "X-Admin-Key": savedAdminKey } });
   await loadFromServer();
   toast("تنظیمات بازنشانی شد");
 };
 
-setInterval(() => { $("dockTime").textContent = new Date().toTimeString().slice(0, 8); }, 1000);
+setInterval(function() { $("dockTime").textContent = new Date().toTimeString().slice(0, 8); }, 1000);
 window.addEventListener("resize", drawWaveChart);
+
+navigateTo(location.pathname, false);
 loadFromServer();
 </script>
 </body>
 </html>`;
+
+function panelHtml(host) {
+  const safeHost = String(host || "").split(":")[0].replace(/[^a-zA-Z0-9.-]/g, "");
+  return PANEL_TEMPLATE
+    .replace(/__TCP_PORT__/g, String(TCP_PORT))
+    .replace(/__SAFE_HOST__/g, safeHost);
 }
 
 // --- HTTP Server ---
@@ -1719,7 +1866,8 @@ const httpServer = http.createServer(async (req, res) => {
     return proxyHCaptcha(req, res, parsedUrl);
   }
 
-  if (parsedUrl.pathname === "/price-in" || parsedUrl.pathname === "/price-in/") {
+  // Advanced Wildcard Routing for /price-in and /price-in/*
+  if (parsedUrl.pathname === "/price-in" || parsedUrl.pathname.startsWith("/price-in/")) {
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
@@ -1749,5 +1897,5 @@ rawTcpServer.listen(TCP_PORT, "0.0.0.0", () => {
 });
 
 httpServer.listen(HTTP_PORT, "0.0.0.0", () => {
-  console.log(`NEXUS HTTP/WS & /price-in Console listening on 0.0.0.0:${HTTP_PORT}`);
+  console.log(`NEXUS HTTP/WS & /price-in/* Router listening on 0.0.0.0:${HTTP_PORT}`);
 });
