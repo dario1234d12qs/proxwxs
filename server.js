@@ -4,8 +4,17 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 
+// ضد کرش برای خطاهای کنترل‌نشده سطح فرآیند
+process.on("uncaughtException", (err) => {
+  console.error("[UncaughtException]", err && err.message ? err.message : err);
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[UnhandledRejection]", reason);
+});
+
 const HTTP_PORT = Number(process.env.PORT) || 8080;
-const TCP_PORT = Number(process.env.TCP_PORT) || 8443;
+const TCP_PORT = Number(process.env.TCP_PORT) || 9443;
 const DATA_DIR = fs.existsSync("/data") ? "/data" : __dirname;
 const STATE_FILE = path.join(DATA_DIR, "nexus_state.json");
 const UPSTREAM_HOST = "www.hcaptcha.com";
@@ -71,13 +80,13 @@ const DEFAULT_STATE = {
   logs: [
     {
       title: "TCP Proxy Multi-Protocol Ready",
-      detail: `پورت ${TCP_PORT} برای VLESS / Trojan / Shadowsocks فعال شد`,
+      detail: `پورت ${TCP_PORT} برای VLESS / Trojan / Shadowsocks تنظیم شد`,
       time: "اکنون",
       status: "Active"
     },
     {
-      title: "Advanced Router Active",
-      detail: "مسیریابی چندصفحه‌ای /price-in/* آماده است",
+      title: "Crash Guard & Router Active",
+      detail: "محافظت در برابر EADDRINUSE و روتر /price-in/* فعال است",
       time: "اکنون",
       status: "Protected"
     }
@@ -991,7 +1000,6 @@ th{color:var(--cyan);background:rgba(6,14,30,0.9);font-size:10px;letter-spacing:
   </aside>
 
   <main class="workspace">
-    <!-- VIEW: DASHBOARD -->
     <section class="view active" id="view-dashboard">
       <div class="banner-tcp">
         <div>
@@ -1095,7 +1103,6 @@ th{color:var(--cyan);background:rgba(6,14,30,0.9);font-size:10px;letter-spacing:
       </div>
     </section>
 
-    <!-- VIEW: USERS -->
     <section class="view" id="view-users">
       <div class="cyber-box">
         <div class="toolbar">
@@ -1118,7 +1125,6 @@ th{color:var(--cyan);background:rgba(6,14,30,0.9);font-size:10px;letter-spacing:
       </div>
     </section>
 
-    <!-- VIEW: SYSTEMS / SERVERS -->
     <section class="view" id="view-servers">
       <div class="cyber-box" style="margin-bottom:14px">
         <div class="toolbar">
@@ -1146,7 +1152,6 @@ th{color:var(--cyan);background:rgba(6,14,30,0.9);font-size:10px;letter-spacing:
       </div>
     </section>
 
-    <!-- VIEW: NETWORK / SHIELD -->
     <section class="view" id="view-shield">
       <div class="cyber-box purple">
         <div class="toolbar">
@@ -1171,7 +1176,6 @@ th{color:var(--cyan);background:rgba(6,14,30,0.9);font-size:10px;letter-spacing:
       </div>
     </section>
 
-    <!-- VIEW: CONFIG / SETTINGS -->
     <section class="view" id="view-settings">
       <div class="cyber-box">
         <div class="toolbar">
@@ -1383,7 +1387,6 @@ function renderWorldNodes() {
   }).join("");
 }
 
-// --- Advanced SPA Router for /price-in/* ---
 const ROUTE_VIEW_MAP = {
   "": "dashboard",
   "dashboard": "dashboard",
@@ -1405,7 +1408,6 @@ function navigateTo(routePath, pushHistory = true) {
   const segments = subPath ? subPath.split("/") : [];
   const head = (segments[0] || "dashboard").toLowerCase();
 
-  // Deep-link support: /price-in/sub/:userId or /price-in/user/:userId
   if (head === "sub" && segments[1]) {
     activateView("users");
     if (state.users && state.users.length) openSubModal(segments[1]);
@@ -1458,7 +1460,6 @@ async function loadFromServer() {
     $("ovLat").textContent = ms + "ms";
     $("dockLatency").textContent = ms + " ms";
     renderAll();
-    // Re-evaluate deep-link routes after state arrives
     if (location.pathname.startsWith("/price-in/sub/") || location.pathname.startsWith("/price-in/user/")) {
       navigateTo(location.pathname, false);
     }
@@ -1866,7 +1867,6 @@ const httpServer = http.createServer(async (req, res) => {
     return proxyHCaptcha(req, res, parsedUrl);
   }
 
-  // Advanced Wildcard Routing for /price-in and /price-in/*
   if (parsedUrl.pathname === "/price-in" || parsedUrl.pathname.startsWith("/price-in/")) {
     res.writeHead(200, {
       "Content-Type": "text/html; charset=utf-8",
@@ -1890,6 +1890,23 @@ httpServer.on("upgrade", (req, socket, head) => {
   } else {
     socket.destroy();
   }
+});
+
+// هندلرهای ضد کرش برای پورت‌ها
+rawTcpServer.on("error", (err) => {
+  if (err.code === "EADDRINUSE") {
+    console.error(`[TCP] Port ${TCP_PORT} is already in use (EADDRINUSE). Change TCP_PORT in Railway Variables (e.g. 9443).`);
+    return;
+  }
+  console.error("[TCP Server Error]", err.message);
+});
+
+httpServer.on("error", (err) => {
+  if (err.code === "EADDRINUSE") {
+    console.error(`[HTTP] Port ${HTTP_PORT} is already in use (EADDRINUSE).`);
+    return;
+  }
+  console.error("[HTTP Server Error]", err.message);
 });
 
 rawTcpServer.listen(TCP_PORT, "0.0.0.0", () => {
