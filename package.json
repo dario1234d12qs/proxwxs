@@ -1,0 +1,12 @@
+{
+  "name": "nexus-tcp-multiprotocol",
+  "version": "2.0.0",
+  "description": "NEXUS Control System - Raw TCP Proxy (VLESS/Trojan/Shadowsocks) & WS Core",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
